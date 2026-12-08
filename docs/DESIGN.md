@@ -16,7 +16,7 @@
 | `tunnel_ground_check` | 逐句参数溯源核验、平移稳定 LogSumExp 与 Helmholtz 自由能 OOD 拒识 | `POST /api/v1/grounding/verify` | `src/tunnel_vent_rag/tunnel_ground_check/service.py` | `tests/test_tunnel_ground_check.py` |
 | `vent_edition_vault` | WAL 乐观锁预案发布/替代/撤销、路径阻塞降级与下游缓存失效广播 | `CLI edition` / `POST /api/v1/editions/transition` | `src/tunnel_vent_rag/vent_edition_vault/service.py` | `tests/test_vent_edition_vault.py` |
 | `jetfan_cite_ledger` | SHA-256 哈希链引用与拒答台账、配置摘要缓存及原子 JSON 导出 | `GET /api/v1/ledger/entries` / `POST /api/v1/ledger/export` | `src/tunnel_vent_rag/jetfan_cite_ledger/service.py` | `tests/test_jetfan_cite_ledger.py` |
-| `tunnel_rag_eval` | 离线 Recall@k / NDCG@k / MRR / 溯源覆盖率评测与空桶安全处理 | `CLI eval` / `POST /api/v1/eval/run` | `src/tunnel_vent_rag/tunnel_rag_eval/service.py` | `tests/test_tunnel_rag_eval.py` |
+| `tunnel_rag_eval` | 离线 Recall@k / NDCG@k / MRR / 溯源覆盖率评测、空桶安全处理与规程修订前后增量对比报告 | `CLI eval` / `POST /api/v1/eval/run` / `POST /api/v1/eval/revision-report` | `src/tunnel_vent_rag/tunnel_rag_eval/service.py` | `tests/test_tunnel_rag_eval.py`、`tests/test_revision_eval_report.py` |
 
 ## 3. 关键边界条件与防错设计
 
@@ -30,6 +30,9 @@
 | 并发修订提交携旧版本号或库路径被普通文件阻塞 | 后提交覆盖最新预案或建库直接报错崩溃 | SQLite `BEGIN IMMEDIATE` 校验 `expected_version`；父路径被阻塞时降级临时库 | `src/tunnel_vent_rag/vent_wal_store.py` | `tests/test_vent_edition_vault.py` |
 | 预案发布/撤销后缓存仍保留旧版规则 | 下游继续使用旧 ACL、旧修订视图或旧台账摘要 | 变更生成新 `config_hash` 并主动失效权限裁剪、修订解析与引用台账三处缓存 | `src/tunnel_vent_rag/vent_edition_vault/service.py` | `tests/test_vent_edition_vault.py` |
 | 离线评测遇到空相关集或全负例分桶 | 计算 Recall/NDCG 时触发除零异常或指标虚高 | 显式划分 `EMPTY_RELEVANT_SET`、`EMPTY_PREDICTIONS` 与 `ALL_NEGATIVE_BUCKET` 安全分桶 | `src/tunnel_vent_rag/tunnel_rag_eval/service.py` | `tests/test_tunnel_rag_eval.py` |
+| 规程条款撤出后整批重跑赶不上交班 | 盲目沿用旧成绩：落选条款撤出会改变候选池，BM25 文档统计与 RRF 排名可能位移 | 逐样本重放 ACL+有效窗算候选池指纹，池一致才 `REUSED`；池变或无法证明则 `RECOMPUTED`/`EXCLUDED_STALE`，受影响样本旧成绩不计入新汇总 | `src/tunnel_vent_rag/tunnel_rag_eval/service.py`、`src/tunnel_vent_rag/pipeline.py` | `tests/test_revision_eval_report.py` |
+| 评测期间并发发版 | 汇总分与逐题依据混入两版规程 | 评测钉住事务一致快照（指纹校验），登记时 `BEGIN IMMEDIATE` 内校验版本号，偏移则整报 `VERSION_SKEW` 不予登记 | `src/tunnel_vent_rag/vent_wal_store.py` | `tests/test_revision_eval_report.py` |
+| 报告回执丢失后重试同批评测 | 同一批报告被重复登记 | `batch_id`（队列指纹+k+目标 config_hash 或调用方幂等键）主键去重，重试返回原回执 `ALREADY_REGISTERED` | `src/tunnel_vent_rag/vent_wal_store.py` | `tests/test_revision_eval_report.py` |
 
 ## 4. 核心一致性与工程不变式
 - **权限与失效前置不变式**：`section_acl_pruner` 与 `smoke_rev_resolver` 必须在 `vent_clause_fuser` 之前执行；任何 `status in {"superseded", "revoked"}` 或未获授权的预案不得进入评分器与引用列表。

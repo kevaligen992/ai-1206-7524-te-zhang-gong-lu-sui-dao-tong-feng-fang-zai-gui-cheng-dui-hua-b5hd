@@ -14,6 +14,7 @@
 - **预案版本仓储与缓存联动失效 (`vent_edition_vault` + `vent_wal_store`)**：采用 SQLite WAL + `BEGIN IMMEDIATE` 乐观版本锁管理防灾预案发布、替代与撤销；遇到只读或被普通文件阻塞的数据库父路径时自动降级到临时库；每次版本变更重算 `config_hash` 并向权限裁剪器、修订解析器与引用台账广播失效。
 - **哈希链引用台账与原子导出 (`jetfan_cite_ledger`)**：以 SHA-256 哈希链持久化每次处置核对单与拒答记录，校验零作废引用不变量，并通过同目录临时文件 `flush + os.fsync + os.replace` 原子导出 JSON。
 - **离线检索与溯源评测 (`tunnel_rag_eval`)**：计算 `Recall@k`、`NDCG@k`、`MRR` 与逐句溯源覆盖率，对空相关集、空预测集与全负样本分桶给出显式状态码与零除保护。
+- **规程修订前后增量对比评测 (`tunnel_rag_eval` + 报告登记）**：规程条款撤出后无需整批重跑——系统按"样本候选池在新旧版间是否逐条款一致"自动判定哪些成绩可沿用、哪些必须重算（落选条款撤出同样可能搅动原排名），受影响样本的旧成绩一律不计入新汇总；评测全程钉住单一规程快照，检出并发发版时整报作废不予登记；报告按 `batch_id` 幂等登记，回执丢失后重试同批次返回原回执、绝不重复登记。
 
 ## 快速运行
 
@@ -26,6 +27,12 @@ PYTHONPATH=src python3 -m tunnel_vent_rag.cli demo
 PYTHONPATH=src python3 -m tunnel_vent_rag.cli degraded
 PYTHONPATH=src python3 -m tunnel_vent_rag.cli ask --query "左线K12+500货车起火怎么控烟？" --role duty_monitor
 PYTHONPATH=src python3 -m tunnel_vent_rag.cli eval
+
+# 规程修订前后对比评测（增量沿用/重算 + 幂等登记）
+PYTHONPATH=src python3 -m tunnel_vent_rag.cli eval --compare --k 4          # 首次：登记基线
+PYTHONPATH=src python3 -m tunnel_vent_rag.cli edition --action revoke --plan-id SOP-SHAFT-V1-HV --expected-version 1
+PYTHONPATH=src python3 -m tunnel_vent_rag.cli eval --compare --k 4          # 修订后：输出对比报告
+PYTHONPATH=src python3 -m tunnel_vent_rag.cli eval --compare --k 4          # 重试同批：返回原回执，不重复登记
 
 # 启动标准库 HTTP API 服务（默认端口 8000，Compose 映射 20024:8000）
 PYTHONPATH=src python3 -m tunnel_vent_rag.server --host 0.0.0.0 --port 8000

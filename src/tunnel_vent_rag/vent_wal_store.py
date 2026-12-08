@@ -36,6 +36,28 @@ class WalStoreSnapshot:
     effective_db_path: str
 
 
+@dataclass(frozen=True)
+class EvalReportRegistration:
+    """Outcome of an idempotent eval-report registration attempt."""
+
+    outcome: str  # REGISTERED | ALREADY_REGISTERED | VERSION_SKEW
+    batch_id: str
+    receipt_id: Optional[str]
+    registered_at: Optional[str]
+    expected_version: int
+    actual_version: int
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "outcome": self.outcome,
+            "batch_id": self.batch_id,
+            "receipt_id": self.receipt_id,
+            "registered_at": self.registered_at,
+            "expected_version": self.expected_version,
+            "actual_version": self.actual_version,
+        }
+
+
 def compute_config_hash(
     editions: Sequence[Mapping[str, object]],
     acl_policy: Mapping[str, object],
@@ -155,11 +177,41 @@ class VentWalStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS eval_corpus_snapshots (
+                    config_hash TEXT PRIMARY KEY,
+                    vault_version INTEGER NOT NULL,
+                    snapshot_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS eval_report_registry (
+                    batch_id TEXT PRIMARY KEY,
+                    cohort_fingerprint TEXT NOT NULL,
+                    k INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    vault_version INTEGER NOT NULL,
+                    report_kind TEXT NOT NULL,
+                    status_code TEXT NOT NULL,
+                    report_json TEXT NOT NULL,
+                    receipt_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
 
             existing = conn.execute("SELECT version FROM vault_meta WHERE id = 1").fetchone()
             if existing is None:
                 now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                editions_copy = [dict(item) for item in seed_editions]
+                # Round-trip seed editions through canonical JSON so the stored config_hash
+                # always matches the fingerprint recomputed from later snapshot reads.
+                editions_copy = json.loads(
+                    json.dumps([dict(item) for item in seed_editions], ensure_ascii=False, sort_keys=True)
+                )
                 for item in editions_copy:
                     conn.execute(
                         """
@@ -201,23 +253,45 @@ class VentWalStore:
             conn.close()
 
     def load_snapshot(self) -> WalStoreSnapshot:
-        conn = self._connect()
-        try:
-            meta = conn.execute("SELECT version, config_hash, acl_policy_json FROM vault_meta WHERE id = 1").fetchone()
-            rows = conn.execute("SELECT payload_json FROM sop_editions ORDER BY plan_id ASC").fetchall()
+        """Read meta + editions inside one transaction and verify the config fingerprint.
+
+        The explicit read transaction gives a consistent snapshot under WAL mode; the
+        fingerprint re-check guards against torn reads if the journal mode is ever changed.
+        """
+        last_seen_hash: Optional[str] = None
+        for _attempt in range(3):
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN")
+                meta = conn.execute("SELECT version, config_hash, acl_policy_json FROM vault_meta WHERE id = 1").fetchone()
+                rows = conn.execute("SELECT payload_json FROM sop_editions ORDER BY plan_id ASC").fetchall()
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
             editions = tuple(json.loads(r["payload_json"]) for r in rows)
             acl_policy = json.loads(meta["acl_policy_json"])
-            return WalStoreSnapshot(
-                version=int(meta["version"]),
-                config_hash=str(meta["config_hash"]),
-                editions=editions,
-                acl_policy=acl_policy,
-                degraded_fallback=self._degraded_fallback,
-                fallback_reason=self._fallback_reason,
-                effective_db_path=self._effective_db_path,
-            )
-        finally:
-            conn.close()
+            config_hash = str(meta["config_hash"])
+            if compute_config_hash(editions, acl_policy) == config_hash:
+                return WalStoreSnapshot(
+                    version=int(meta["version"]),
+                    config_hash=config_hash,
+                    editions=editions,
+                    acl_policy=acl_policy,
+                    degraded_fallback=self._degraded_fallback,
+                    fallback_reason=self._fallback_reason,
+                    effective_db_path=self._effective_db_path,
+                )
+            last_seen_hash = config_hash
+        raise RuntimeError(
+            f"Vault snapshot fingerprint mismatch persisted after retries (last seen: {last_seen_hash})."
+        )
 
     def apply_edition_transition(
         self,
@@ -341,6 +415,178 @@ class VentWalStore:
         try:
             rows = conn.execute(
                 "SELECT seq_id, version, action, plan_id, config_hash, created_at FROM vault_events ORDER BY seq_id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def register_eval_report(
+        self,
+        *,
+        batch_id: str,
+        expected_vault_version: int,
+        cohort_fingerprint: str,
+        k: int,
+        config_hash: str,
+        report_kind: str,
+        status_code: str,
+        report_json: str,
+        corpus_snapshot_json: str,
+    ) -> EvalReportRegistration:
+        """Atomically register an eval report: version guard + idempotent dedupe in one transaction.
+
+        - VERSION_SKEW: the vault moved to a newer version mid-evaluation; nothing is registered.
+        - ALREADY_REGISTERED: same batch_id seen before (e.g. receipt lost and batch retried);
+          the original receipt is returned and no duplicate row is created.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            meta = conn.execute("SELECT version FROM vault_meta WHERE id = 1").fetchone()
+            current_version = int(meta["version"])
+            if current_version != expected_vault_version:
+                conn.execute("ROLLBACK")
+                return EvalReportRegistration(
+                    outcome="VERSION_SKEW",
+                    batch_id=batch_id,
+                    receipt_id=None,
+                    registered_at=None,
+                    expected_version=expected_vault_version,
+                    actual_version=current_version,
+                )
+
+            existing = conn.execute(
+                "SELECT receipt_id, created_at FROM eval_report_registry WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            if existing is not None:
+                conn.execute("COMMIT")
+                return EvalReportRegistration(
+                    outcome="ALREADY_REGISTERED",
+                    batch_id=batch_id,
+                    receipt_id=str(existing["receipt_id"]),
+                    registered_at=str(existing["created_at"]),
+                    expected_version=expected_vault_version,
+                    actual_version=current_version,
+                )
+
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            receipt_id = "RPT-" + hashlib.sha256(f"{batch_id}|{config_hash}|{now}".encode("utf-8")).hexdigest()[:20]
+            conn.execute(
+                """
+                INSERT INTO eval_report_registry (
+                    batch_id, cohort_fingerprint, k, config_hash, vault_version,
+                    report_kind, status_code, report_json, receipt_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch_id,
+                    cohort_fingerprint,
+                    int(k),
+                    config_hash,
+                    expected_vault_version,
+                    report_kind,
+                    status_code,
+                    report_json,
+                    receipt_id,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO eval_corpus_snapshots (config_hash, vault_version, snapshot_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (config_hash, expected_vault_version, corpus_snapshot_json, now),
+            )
+            conn.execute("COMMIT")
+            return EvalReportRegistration(
+                outcome="REGISTERED",
+                batch_id=batch_id,
+                receipt_id=receipt_id,
+                registered_at=now,
+                expected_version=expected_vault_version,
+                actual_version=current_version,
+            )
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def latest_eval_report_for_cohort(
+        self,
+        cohort_fingerprint: str,
+        exclude_config_hash: Optional[str] = None,
+    ) -> Optional[Dict[str, object]]:
+        """Fetch the most recently registered report row for a cohort.
+
+        When exclude_config_hash is given, reports registered against that regulation
+        version are skipped, so a retry after a lost receipt resolves the same
+        previous-version baseline and reproduces the same batch_id.
+        """
+        conn = self._connect()
+        try:
+            if exclude_config_hash is not None:
+                row = conn.execute(
+                    """
+                    SELECT batch_id, cohort_fingerprint, k, config_hash, vault_version,
+                           report_kind, status_code, report_json, receipt_id, created_at
+                    FROM eval_report_registry
+                    WHERE cohort_fingerprint = ? AND config_hash != ?
+                    ORDER BY rowid DESC
+                    LIMIT 1
+                    """,
+                    (cohort_fingerprint, exclude_config_hash),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT batch_id, cohort_fingerprint, k, config_hash, vault_version,
+                           report_kind, status_code, report_json, receipt_id, created_at
+                    FROM eval_report_registry
+                    WHERE cohort_fingerprint = ?
+                    ORDER BY rowid DESC
+                    LIMIT 1
+                    """,
+                    (cohort_fingerprint,),
+                ).fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            result["report"] = json.loads(result.pop("report_json"))
+            return result
+        finally:
+            conn.close()
+
+    def get_corpus_snapshot(self, config_hash: str) -> Optional[Dict[str, object]]:
+        """Fetch the stored corpus snapshot (editions + ACL policy) for a config_hash."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT snapshot_json FROM eval_corpus_snapshots WHERE config_hash = ?", (config_hash,)
+            ).fetchone()
+            if row is None:
+                return None
+            return json.loads(row["snapshot_json"])
+        finally:
+            conn.close()
+
+    def list_eval_reports(self, limit: int = 200) -> List[Dict[str, object]]:
+        """List registered eval reports (metadata only, no report payloads)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT batch_id, cohort_fingerprint, k, config_hash, vault_version,
+                       report_kind, status_code, receipt_id, created_at
+                FROM eval_report_registry
+                ORDER BY rowid ASC
+                LIMIT ?
+                """,
+                (int(limit),),
             ).fetchall()
             return [dict(r) for r in rows]
         finally:

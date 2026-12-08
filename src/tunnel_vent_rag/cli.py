@@ -50,6 +50,21 @@ def build_parser() -> argparse.ArgumentParser:
     ev_p = sub.add_parser("eval", help="Run offline RAG evaluation suite.")
     ev_p.add_argument("--dataset", default=None, help="Optional path to evaluation cases JSON.")
     ev_p.add_argument("--k", type=int, default=5)
+    ev_p.add_argument(
+        "--compare",
+        action="store_true",
+        help="Run incremental before/after revision comparison against the last registered baseline.",
+    )
+    ev_p.add_argument(
+        "--baseline-report",
+        default=None,
+        help="Optional path to an explicit baseline bundle JSON (config_hash, corpus_snapshot, report).",
+    )
+    ev_p.add_argument(
+        "--batch-id",
+        default=None,
+        help="Idempotency key: retrying the same batch with the same id never duplicates registration.",
+    )
 
     return parser
 
@@ -122,8 +137,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cases_data = None
         if args.dataset:
             cases_data = json.loads(Path(args.dataset).read_text(encoding="utf-8"))
-        report = pipeline.run_eval(cases_payload=cases_data, k=args.k)
-        output = {"ok": True, "eval_report": report.to_dict()}
+        if args.compare:
+            baseline_bundle = None
+            if args.baseline_report:
+                baseline_bundle = json.loads(Path(args.baseline_report).read_text(encoding="utf-8"))
+            report = pipeline.run_revision_eval(
+                cases_payload=cases_data,
+                k=args.k,
+                batch_id=args.batch_id or None,
+                baseline_bundle=baseline_bundle,
+            )
+            output = {"ok": True, "revision_eval_report": report.to_dict()}
+        else:
+            report = pipeline.run_eval(cases_payload=cases_data, k=args.k)
+            output = {"ok": True, "eval_report": report.to_dict()}
     else:
         output = {"ok": False, "error_code": "UNKNOWN_COMMAND"}
         exit_code = 2

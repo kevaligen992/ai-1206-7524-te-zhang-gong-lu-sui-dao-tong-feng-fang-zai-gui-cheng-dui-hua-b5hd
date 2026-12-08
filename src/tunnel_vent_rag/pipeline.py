@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .jetfan_cite_ledger import JetfanCiteLedgerService, LedgerExportReceipt
 from .jetfan_dialog_lexer import DialogContext, JetfanDialogLexerService, LexedDialogTurn
@@ -16,14 +16,28 @@ from .section_acl_pruner import (
 )
 from .smoke_rev_resolver import RevisionEditionNode, SmokeRevResolverService
 from .tunnel_ground_check import GroundingEvidenceItem, TunnelGroundCheckService
-from .tunnel_rag_eval import EvalQueryCase, EvalSummaryReport, TunnelRagEvalService
+from .tunnel_rag_eval import (
+    DispositionDecision,
+    EvalQueryCase,
+    EvalSummaryReport,
+    RevisionComparisonReport,
+    RevisionEvalCase,
+    RevisionEvalPlanner,
+    SampleDisposition,
+    TunnelRagEvalService,
+    build_clause_index,
+    clause_content_fingerprint,
+    compute_cohort_fingerprint,
+    default_batch_id,
+    diff_clause_indexes,
+)
 from .vent_clause_fuser import ClauseCandidate, FuseQuerySpec, VentClauseFuserService
 from .vent_edition_vault import (
     EditionTransitionRequest,
     EditionTransitionResult,
     VentEditionVaultService,
 )
-from .vent_wal_store import VentWalStore
+from .vent_wal_store import VentWalStore, WalStoreSnapshot
 
 
 def _project_root() -> Path:
@@ -47,8 +61,36 @@ def default_sample_paths() -> Tuple[Path, Path, Path]:
     )
 
 
+def default_revision_cohort_path() -> Path:
+    return _project_root() / "sample_data" / "vent_eval_revision_cohort.json"
+
+
 def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+REVISION_REPORT_NOTES: Tuple[str, ...] = (
+    "REUSED/POOL_UNCHANGED：样本在其 operator/as_of 下的候选池于新旧规程间逐条款一致，成绩沿用。",
+    "RECOMPUTED/CANDIDATE_POOL_CHANGED_RANK_SHIFT：落选条款撤出或条款新增/变更会改变候选池，"
+    "原靠前条款排名可能位移，旧成绩不计入，已按新版规程重算。",
+    "RECOMPUTED/PREDICTION_REFERENCES_WITHDRAWN_CLAUSE：旧预测命中已撤出条款，必须重算。",
+    "EXCLUDED_STALE/GOLD_REFERENCES_WITHDRAWN_CLAUSE：标注集引用已撤出条款，样本待重新标注，旧成绩不计入新汇总。",
+    "VERSION_SKEW：评测期间检出并发发版，汇总分与逐题依据须出自同一版规程，本报告未登记，请重试。",
+    "登记幂等：batch_id 由队列指纹、k 与目标 config_hash 决定（或调用方指定），"
+    "回执丢失后重试同一批评测返回原回执，不重复登记。",
+)
+
+
+def _case_dict_matches(stored: Mapping[str, object], case: EvalQueryCase) -> bool:
+    """True when a stored baseline case dict carries identical scored fields to the submitted case."""
+    return (
+        sorted(str(x) for x in stored.get("relevant_clause_ids", ())) == sorted(case.relevant_clause_ids)
+        and tuple(str(x) for x in stored.get("predicted_clause_ids", ())) == case.predicted_clause_ids
+        and int(stored.get("grounded_sentences", 0)) == case.grounded_sentences
+        and int(stored.get("total_sentences", 0)) == case.total_sentences
+        and int(stored.get("revoked_cited", 0)) == case.revoked_cited
+        and int(stored.get("acl_denied_cited", 0)) == case.acl_denied_cited
+    )
 
 
 class TunnelVentPipeline:
@@ -107,11 +149,49 @@ class TunnelVentPipeline:
     ) -> Tuple[Dict[str, object], DialogContext]:
         self._turn_seq += 1
         turn_id = f"TURN-{self._turn_seq:04d}"
+        snap = self.wal_store.load_snapshot()
+        core, next_ctx, ledger_kwargs = self._run_retrieval_pipeline(
+            query=query,
+            operator=operator,
+            as_of_utc=as_of_utc,
+            context=context,
+            turn_index=turn_index,
+            top_k=top_k,
+            candidate_draft=candidate_draft,
+            snap=snap,
+        )
+        ledger_entry = self.cite_ledger.append_record(
+            turn_id=turn_id,
+            operator_id=operator.operator_id,
+            shift_role=operator.shift_role,
+            config_hash=snap.config_hash,
+            **ledger_kwargs,
+        )
+        payload = dict(core)
+        payload["turn_id"] = turn_id
+        payload["ledger_entry"] = ledger_entry.to_dict()
+        return payload, next_ctx
 
+    def _run_retrieval_pipeline(
+        self,
+        *,
+        query: str,
+        operator: OperatorAclContext,
+        as_of_utc: str,
+        context: Optional[DialogContext],
+        turn_index: int,
+        top_k: int,
+        candidate_draft: Optional[str],
+        snap: WalStoreSnapshot,
+    ) -> Tuple[Dict[str, object], DialogContext, Dict[str, object]]:
+        """Ledger-free retrieval + grounding against a pinned vault snapshot.
+
+        Returns (core_payload, next_context, ledger_kwargs). The online ``ask_turn`` appends
+        the citation ledger itself; offline evaluation reuses this kernel without ledger writes.
+        """
         lexed: LexedDialogTurn
         lexed, next_ctx = self.lexer.lex_turn(query, context=context, turn_index=turn_index)
 
-        snap = self.wal_store.load_snapshot()
         editions = snap.editions
 
         # Step 1: Pre-retrieval ACL pruning BEFORE any scoring
@@ -206,19 +286,14 @@ class TunnelVentPipeline:
                 if has_acl_deny_for_target
                 else ("ALL_PLANS_ACL_DENIED" if not authorized_set else "NO_ACTIVE_EDITION_IN_WINDOW")
             )
-            ledger_entry = self.cite_ledger.append_record(
-                turn_id=turn_id,
-                operator_id=operator.operator_id,
-                shift_role=operator.shift_role,
-                decision=decision,
-                abstained=True,
-                abstain_reason=reason,
-                acl_denied_plan_ids=acl_denied_ids,
-                revoked_blocked_plan_ids=revoked_blocked_ids,
-                config_hash=snap.config_hash,
-            )
-            payload = {
-                "turn_id": turn_id,
+            ledger_kwargs: Dict[str, object] = {
+                "decision": decision,
+                "abstained": True,
+                "abstain_reason": reason,
+                "acl_denied_plan_ids": acl_denied_ids,
+                "revoked_blocked_plan_ids": revoked_blocked_ids,
+            }
+            core = {
                 "config_hash": snap.config_hash,
                 "vault_version": snap.version,
                 "lexed": lexed.to_dict(),
@@ -234,9 +309,8 @@ class TunnelVentPipeline:
                     "cited_plan_ids": [],
                     "grounding_coverage": 0.0,
                 },
-                "ledger_entry": ledger_entry.to_dict(),
             }
-            return payload, next_ctx
+            return core, next_ctx, ledger_kwargs
 
         # Step 4: Hybrid BM25 + dense RRF fusion
         fuse_query = FuseQuerySpec(
@@ -277,23 +351,16 @@ class TunnelVentPipeline:
             candidate_draft=candidate_draft,
         )
 
-        # Step 6: Append to SHA-256 hash-chained citation & refusal ledger
-        ledger_entry = self.cite_ledger.append_record(
-            turn_id=turn_id,
-            operator_id=operator.operator_id,
-            shift_role=operator.shift_role,
-            decision=grounding_report.decision,
-            abstained=grounding_report.abstained,
-            abstain_reason=grounding_report.abstain_reason,
-            cited_plan_ids=grounding_report.cited_plan_ids,
-            cited_clause_ids=grounding_report.cited_clause_ids,
-            acl_denied_plan_ids=acl_denied_ids,
-            revoked_blocked_plan_ids=revoked_blocked_ids,
-            config_hash=snap.config_hash,
-        )
-
-        payload = {
-            "turn_id": turn_id,
+        ledger_kwargs = {
+            "decision": grounding_report.decision,
+            "abstained": grounding_report.abstained,
+            "abstain_reason": grounding_report.abstain_reason,
+            "cited_plan_ids": grounding_report.cited_plan_ids,
+            "cited_clause_ids": grounding_report.cited_clause_ids,
+            "acl_denied_plan_ids": acl_denied_ids,
+            "revoked_blocked_plan_ids": revoked_blocked_ids,
+        }
+        core = {
             "config_hash": snap.config_hash,
             "vault_version": snap.version,
             "lexed": lexed.to_dict(),
@@ -301,9 +368,8 @@ class TunnelVentPipeline:
             "revision_resolve": rev_result.to_dict(),
             "fusion": fuse_result.to_dict(),
             "grounding": grounding_report.to_dict(),
-            "ledger_entry": ledger_entry.to_dict(),
         }
-        return payload, next_ctx
+        return core, next_ctx, ledger_kwargs
 
     def ask_conversation(
         self,
@@ -347,6 +413,493 @@ class TunnelVentPipeline:
             cases_payload = _load_json(eval_path)
         cases = [EvalQueryCase.from_dict(item) for item in cases_payload]
         return self.evaluator.evaluate(cases, k=k)
+
+    @staticmethod
+    def _operator_from_mapping(raw: Optional[Mapping[str, object]], query_id: str) -> OperatorAclContext:
+        if raw is None:
+            raise ValueError(f"Sample {query_id} requires a retrieval.operator mapping for re-run.")
+        return OperatorAclContext(
+            operator_id=str(raw.get("operator_id", "eval_operator")),
+            shift_role=str(raw.get("shift_role", "duty_monitor")),
+            clearance_level=int(raw.get("clearance_level", 1)),
+            allowed_bores=tuple(str(x) for x in raw.get("allowed_bores", ())),
+            allowed_sections=tuple(str(x) for x in raw.get("allowed_sections", ())),
+            allowed_cross_passages=tuple(str(x) for x in raw.get("allowed_cross_passages", ())),
+        )
+
+    def _pool_map(
+        self,
+        *,
+        editions: Sequence[Mapping[str, object]],
+        acl_policy: Mapping[str, object],
+        operator: OperatorAclContext,
+        as_of_utc: str,
+    ) -> Dict[str, str]:
+        """Replay ACL pruning + revision filtering on a corpus snapshot.
+
+        Returns {clause_id: content_fingerprint} for the sample's retrieval candidate pool.
+        Temporary services are used so the online services' caches stay untouched.
+        """
+        pruner = SectionAclPrunerService(policy=AclPolicyConfig.from_dict(acl_policy))
+        resolver = SmokeRevResolverService()
+        descriptors = [
+            PlanAclDescriptor(
+                plan_id=str(ed["plan_id"]),
+                section_id=str(ed.get("section_id", "")),
+                bore=str(ed.get("bore", "")),
+                cross_passages=tuple(str(x) for x in ed.get("cross_passages", ())),
+                required_clearance=int(ed.get("required_clearance", 1)),
+                allowed_roles=tuple(str(x) for x in ed.get("allowed_roles", ())),
+                tags=tuple(str(x) for x in ed.get("tags", ())),
+            )
+            for ed in editions
+        ]
+        acl_result = pruner.prune(operator=operator, plans=descriptors, config_hash="eval-pool-probe")
+        authorized = set(acl_result.authorized_plan_ids)
+        nodes = [
+            RevisionEditionNode(
+                plan_id=str(ed["plan_id"]),
+                edition_version=int(ed.get("edition_version", 1)),
+                status=str(ed.get("status", "active")),
+                section_id=str(ed.get("section_id", "")),
+                bore=str(ed.get("bore", "")),
+                hazard_mode=str(ed.get("hazard_mode", "")),
+                effective_start_utc=str(ed["effective_start_utc"]),
+                effective_end_utc=str(ed["effective_end_utc"]),
+                supersedes_plan_id=ed.get("supersedes_plan_id"),
+                superseded_by=ed.get("superseded_by"),
+            )
+            for ed in editions
+            if str(ed["plan_id"]) in authorized
+        ]
+        rev_result = resolver.resolve(editions=nodes, as_of_utc=as_of_utc, config_hash="eval-pool-probe")
+        valid = set(rev_result.valid_plan_ids)
+        pool: Dict[str, str] = {}
+        for ed in editions:
+            if str(ed["plan_id"]) not in valid:
+                continue
+            for clause in ed.get("clauses", ()) or ():
+                pool[str(clause["clause_id"])] = clause_content_fingerprint(ed, clause)
+        return pool
+
+    def _sample_pool_changed(
+        self,
+        sample: RevisionEvalCase,
+        baseline_corpus: Mapping[str, object],
+        snap_new: WalStoreSnapshot,
+    ) -> Optional[bool]:
+        hint = sample.retrieval
+        if hint is None or hint.operator is None:
+            return None
+        operator = self._operator_from_mapping(hint.operator, sample.case.query_id)
+        old_pool = self._pool_map(
+            editions=baseline_corpus["editions"],  # type: ignore[index]
+            acl_policy=baseline_corpus["acl_policy"],  # type: ignore[index]
+            operator=operator,
+            as_of_utc=hint.as_of_utc,
+        )
+        new_pool = self._pool_map(
+            editions=snap_new.editions,
+            acl_policy=snap_new.acl_policy,
+            operator=operator,
+            as_of_utc=hint.as_of_utc,
+        )
+        return old_pool != new_pool
+
+    def _sample_rerunnable(
+        self,
+        sample: RevisionEvalCase,
+        default_operator: Optional[Mapping[str, object]],
+    ) -> bool:
+        hint = sample.retrieval
+        return bool(
+            hint is not None
+            and hint.query_text.strip()
+            and (hint.operator is not None or default_operator is not None)
+        )
+
+    def rerun_case_for_eval(
+        self,
+        sample: RevisionEvalCase,
+        *,
+        snap: WalStoreSnapshot,
+        k: int,
+        default_operator: Optional[Mapping[str, object]] = None,
+    ) -> EvalQueryCase:
+        """Re-run one cohort sample's retrieval against a pinned snapshot and rebuild its case."""
+        hint = sample.retrieval
+        if hint is None or not hint.query_text.strip():
+            raise ValueError(f"Sample {sample.case.query_id} carries no retrieval query_text for re-run.")
+        operator = self._operator_from_mapping(hint.operator or default_operator, sample.case.query_id)
+        core, _next_ctx, ledger_kwargs = self._run_retrieval_pipeline(
+            query=hint.query_text,
+            operator=operator,
+            as_of_utc=hint.as_of_utc,
+            context=DialogContext(),
+            turn_index=0,
+            top_k=hint.top_k or k,
+            candidate_draft=None,
+            snap=snap,
+        )
+        grounding = core["grounding"]  # type: ignore[assignment]
+        predicted = tuple(str(hit["clause_id"]) for hit in core["fusion"]["hits"])  # type: ignore[index]
+        grounded_n = len(grounding.get("checklist_sentences", ()))
+        total_n = grounded_n + len(grounding.get("rejected_sentences", ()))
+        cited_plans = set(ledger_kwargs.get("cited_plan_ids", ()) or ())
+        revoked_cited = len(cited_plans & set(ledger_kwargs.get("revoked_blocked_plan_ids", ()) or ()))
+        acl_cited = len(cited_plans & set(ledger_kwargs.get("acl_denied_plan_ids", ()) or ()))
+        return EvalQueryCase(
+            query_id=sample.case.query_id,
+            relevant_clause_ids=sample.case.relevant_clause_ids,
+            predicted_clause_ids=predicted,
+            grounded_sentences=grounded_n,
+            total_sentences=total_n,
+            revoked_cited=revoked_cited,
+            acl_denied_cited=acl_cited,
+        )
+
+    @staticmethod
+    def _normalize_baseline_bundle(bundle: Mapping[str, object]) -> Dict[str, object]:
+        for key in ("config_hash", "vault_version", "corpus_snapshot", "report"):
+            if key not in bundle:
+                raise ValueError(f"baseline_bundle is missing required key '{key}'.")
+        corpus = bundle["corpus_snapshot"]
+        if not isinstance(corpus, Mapping) or "editions" not in corpus or "acl_policy" not in corpus:
+            raise ValueError("baseline_bundle.corpus_snapshot must contain editions and acl_policy.")
+        report = bundle["report"]
+        if not isinstance(report, Mapping) or "cases" not in report or "summary" not in report:
+            raise ValueError("baseline_bundle.report must contain cases and summary.")
+        return {
+            "config_hash": str(bundle["config_hash"]),
+            "vault_version": int(bundle["vault_version"]),
+            "k": bundle.get("k"),
+            "corpus_snapshot": corpus,
+            "report": report,
+        }
+
+    def _load_registry_baseline(self, cohort_fingerprint: str, current_config_hash: str) -> Optional[Dict[str, object]]:
+        # Only a report from a *different* regulation version qualifies as a before/after
+        # baseline; this also makes a lost-receipt retry reproduce the identical batch_id.
+        row = self.wal_store.latest_eval_report_for_cohort(cohort_fingerprint, exclude_config_hash=current_config_hash)
+        if row is None:
+            return None
+        corpus = self.wal_store.get_corpus_snapshot(str(row["config_hash"]))
+        report = row["report"]
+        if corpus is None or not isinstance(report, Mapping):
+            return None
+        if "cases" not in report or "summary" not in report:
+            return None
+        return {
+            "config_hash": str(row["config_hash"]),
+            "vault_version": int(row["vault_version"]),
+            "k": row.get("k"),
+            "corpus_snapshot": corpus,
+            "report": report,
+        }
+
+    def _finalize_registration(
+        self,
+        *,
+        register: bool,
+        on_before_register: Optional[Callable[["TunnelVentPipeline"], None]],
+        batch_id: str,
+        snap_new: WalStoreSnapshot,
+        cohort_fingerprint: str,
+        k: int,
+        report_kind: str,
+        status_code: str,
+        report_payload: Mapping[str, object],
+    ) -> Dict[str, object]:
+        if not register:
+            return {
+                "outcome": "SKIPPED",
+                "batch_id": batch_id,
+                "receipt_id": None,
+                "registered_at": None,
+                "already_registered": False,
+            }
+        if on_before_register is not None:
+            on_before_register(self)
+        registration = self.wal_store.register_eval_report(
+            batch_id=batch_id,
+            expected_vault_version=snap_new.version,
+            cohort_fingerprint=cohort_fingerprint,
+            k=k,
+            config_hash=snap_new.config_hash,
+            report_kind=report_kind,
+            status_code=status_code,
+            report_json=json.dumps(report_payload, ensure_ascii=False, sort_keys=True),
+            corpus_snapshot_json=json.dumps(
+                {"editions": snap_new.editions, "acl_policy": snap_new.acl_policy},
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+        )
+        result = registration.to_dict()
+        result["already_registered"] = registration.outcome == "ALREADY_REGISTERED"
+        return result
+
+    @staticmethod
+    def _version_consistency_block(
+        snap_new: WalStoreSnapshot,
+        registration: Mapping[str, object],
+    ) -> Dict[str, object]:
+        return {
+            "pinned_vault_version": snap_new.version,
+            "pinned_config_hash": snap_new.config_hash,
+            "recomputed_samples_scored_from_pinned_snapshot": True,
+            "reuse_rule": "仅当样本在其 operator/as_of 下的候选池于新旧版本间逐条款一致时才沿用旧成绩",
+            "exclusion_rule": "受影响样本的旧成绩一律不计入新汇总",
+            "single_version_guarantee": "汇总分与逐题依据均出自 pinned_config_hash 对应规程版本；检出并发发版时报告不予登记",
+            "concurrent_transition_detected": registration.get("outcome") == "VERSION_SKEW",
+        }
+
+    def run_revision_eval(
+        self,
+        *,
+        cases_payload: Optional[Sequence[Mapping[str, object]]] = None,
+        k: int = 5,
+        batch_id: Optional[str] = None,
+        baseline_bundle: Optional[Mapping[str, object]] = None,
+        default_operator: Optional[Mapping[str, object]] = None,
+        register: bool = True,
+        on_before_register: Optional[Callable[["TunnelVentPipeline"], None]] = None,
+    ) -> RevisionComparisonReport:
+        """Run an incremental before/after regulation-revision comparison evaluation.
+
+        Scores are reused only for samples whose retrieval candidate pool is provably
+        identical across the revision; affected samples are recomputed against the pinned
+        snapshot, and stale samples that can be neither reused nor recomputed are excluded
+        from the new summary (their old scores never count). Registration is idempotent
+        per batch_id and guarded against concurrent edition transitions.
+        """
+        if k <= 0:
+            raise ValueError("k must be a positive integer.")
+        if cases_payload is None:
+            cases_payload = _load_json(default_revision_cohort_path())
+        samples = [RevisionEvalCase.from_dict(item) for item in cases_payload]
+        cohort_fp = compute_cohort_fingerprint(samples)
+
+        snap_new = self.wal_store.load_snapshot()
+        baseline = (
+            self._normalize_baseline_bundle(baseline_bundle)
+            if baseline_bundle is not None
+            else self._load_registry_baseline(cohort_fp, snap_new.config_hash)
+        )
+
+        if baseline is None:
+            return self._establish_baseline(
+                samples=samples,
+                cohort_fp=cohort_fp,
+                k=k,
+                snap_new=snap_new,
+                batch_id=batch_id,
+                register=register,
+                on_before_register=on_before_register,
+            )
+
+        new_index = build_clause_index(snap_new.editions)
+        old_index = build_clause_index(baseline["corpus_snapshot"]["editions"])  # type: ignore[index]
+        diff = diff_clause_indexes(old_index, new_index)
+
+        baseline_report: Mapping[str, object] = baseline["report"]  # type: ignore[assignment]
+        baseline_cases = {str(c["query_id"]): c for c in baseline_report.get("cases", [])}  # type: ignore[union-attr]
+        baseline_outcomes = {
+            str(q["query_id"]): q
+            for q in baseline_report.get("summary", {}).get("per_query", [])  # type: ignore[union-attr]
+        }
+
+        effective_batch_id = batch_id or default_batch_id(cohort_fp, k, snap_new.config_hash, baseline["config_hash"])  # type: ignore[arg-type]
+        planner = RevisionEvalPlanner()
+
+        after_cases: List[EvalQueryCase] = []
+        pending: List[Tuple[RevisionEvalCase, DispositionDecision]] = []
+        for sample in samples:
+            stored_case = baseline_cases.get(sample.case.query_id)
+            intact = stored_case is not None and _case_dict_matches(stored_case, sample.case)
+            pool_changed = self._sample_pool_changed(sample, baseline["corpus_snapshot"], snap_new)  # type: ignore[arg-type]
+            rerunnable = self._sample_rerunnable(sample, default_operator)
+            decision = planner.plan(sample, diff, tuple(new_index), pool_changed, intact, rerunnable)
+            pending.append((sample, decision))
+            if decision.action == "REUSED":
+                # The stored baseline case is re-scored verbatim; its old outcome carries over.
+                after_cases.append(EvalQueryCase.from_dict(stored_case))
+            elif decision.action == "RECOMPUTED":
+                after_cases.append(
+                    self.rerun_case_for_eval(sample, snap=snap_new, k=k, default_operator=default_operator)
+                )
+            # EXCLUDED_STALE: old score is dropped and never enters the new summary.
+
+        after_summary = self.evaluator.evaluate(after_cases, k=k)
+        after_outcomes = {o.query_id: o.to_dict() for o in after_summary.per_query}
+
+        dispositions: List[SampleDisposition] = []
+        reused = recomputed = excluded = 0
+        for sample, decision in pending:
+            qid = sample.case.query_id
+            if decision.action == "REUSED":
+                reused += 1
+                included = True
+            elif decision.action == "RECOMPUTED":
+                recomputed += 1
+                included = True
+            else:
+                excluded += 1
+                included = False
+            dispositions.append(
+                SampleDisposition(
+                    query_id=qid,
+                    action=decision.action,
+                    reason_code=decision.reason_code,
+                    reason_detail=decision.reason_detail,
+                    included_in_current_summary=included,
+                    old_outcome=baseline_outcomes.get(qid),
+                    new_outcome=after_outcomes.get(qid),
+                )
+            )
+
+        counts = {
+            "total_samples": len(samples),
+            "reused": reused,
+            "recomputed": recomputed,
+            "excluded_stale": excluded,
+        }
+        status_code = "OK" if excluded == 0 else "OK_WITH_EXCLUSIONS"
+
+        report_payload: Dict[str, object] = {
+            "report_kind": "REVISION_COMPARISON",
+            "batch_id": effective_batch_id,
+            "k": k,
+            "cohort_fingerprint": cohort_fp,
+            "config_hash": snap_new.config_hash,
+            "vault_version": snap_new.version,
+            "baseline": {
+                "config_hash": baseline["config_hash"],
+                "vault_version": baseline["vault_version"],
+            },
+            "corpus_diff": diff.to_dict(),
+            "cases": [c.to_dict() for c in after_cases],
+            "summary": after_summary.to_dict(),
+            "dispositions": [d.to_dict() for d in dispositions],
+            "counts": counts,
+        }
+        registration = self._finalize_registration(
+            register=register,
+            on_before_register=on_before_register,
+            batch_id=effective_batch_id,
+            snap_new=snap_new,
+            cohort_fingerprint=cohort_fp,
+            k=k,
+            report_kind="REVISION_COMPARISON",
+            status_code=status_code,
+            report_payload=report_payload,
+        )
+        if registration["outcome"] == "VERSION_SKEW":
+            status_code = "VERSION_SKEW"
+
+        return RevisionComparisonReport(
+            status_code=status_code,
+            batch_id=effective_batch_id,
+            k=k,
+            cohort_fingerprint=cohort_fp,
+            baseline={
+                "config_hash": baseline["config_hash"],
+                "vault_version": baseline["vault_version"],
+                "k": baseline.get("k"),
+                "summary": baseline_report.get("summary"),
+            },
+            current={
+                "config_hash": snap_new.config_hash,
+                "vault_version": snap_new.version,
+                "k": k,
+                "summary": after_summary.to_dict(),
+                "scored_cases": len(after_cases),
+            },
+            corpus_diff=diff.to_dict(),
+            dispositions=tuple(dispositions),
+            counts=counts,
+            version_consistency=self._version_consistency_block(snap_new, registration),
+            registration=registration,
+            notes=REVISION_REPORT_NOTES,
+        )
+
+    def _establish_baseline(
+        self,
+        *,
+        samples: Sequence[RevisionEvalCase],
+        cohort_fp: str,
+        k: int,
+        snap_new: WalStoreSnapshot,
+        batch_id: Optional[str],
+        register: bool,
+        on_before_register: Optional[Callable[["TunnelVentPipeline"], None]],
+    ) -> RevisionComparisonReport:
+        """First evaluation of a cohort: score submitted predictions and register as the baseline."""
+        summary = self.evaluator.evaluate([s.case for s in samples], k=k)
+        effective_batch_id = batch_id or default_batch_id(cohort_fp, k, snap_new.config_hash, None)
+        outcomes_by_id = {o.query_id: o.to_dict() for o in summary.per_query}
+        dispositions = tuple(
+            SampleDisposition(
+                query_id=s.case.query_id,
+                action="SCORED_FRESH",
+                reason_code="NO_BASELINE_AVAILABLE",
+                reason_detail="未找到可对比的历史基线，本次成绩登记为基线，供后续规程修订对比。",
+                included_in_current_summary=True,
+                old_outcome=None,
+                new_outcome=outcomes_by_id.get(s.case.query_id),
+            )
+            for s in samples
+        )
+        report_payload: Dict[str, object] = {
+            "report_kind": "BASELINE",
+            "batch_id": effective_batch_id,
+            "k": k,
+            "cohort_fingerprint": cohort_fp,
+            "config_hash": snap_new.config_hash,
+            "vault_version": snap_new.version,
+            "cases": [s.case.to_dict() for s in samples],
+            "summary": summary.to_dict(),
+        }
+        status_code = "BASELINE_ESTABLISHED"
+        registration = self._finalize_registration(
+            register=register,
+            on_before_register=on_before_register,
+            batch_id=effective_batch_id,
+            snap_new=snap_new,
+            cohort_fingerprint=cohort_fp,
+            k=k,
+            report_kind="BASELINE",
+            status_code=status_code,
+            report_payload=report_payload,
+        )
+        if registration["outcome"] == "VERSION_SKEW":
+            status_code = "VERSION_SKEW"
+        return RevisionComparisonReport(
+            status_code=status_code,
+            batch_id=effective_batch_id,
+            k=k,
+            cohort_fingerprint=cohort_fp,
+            baseline=None,
+            current={
+                "config_hash": snap_new.config_hash,
+                "vault_version": snap_new.version,
+                "k": k,
+                "summary": summary.to_dict(),
+                "scored_cases": len(samples),
+            },
+            corpus_diff=None,
+            dispositions=dispositions,
+            counts={
+                "total_samples": len(samples),
+                "reused": 0,
+                "recomputed": 0,
+                "excluded_stale": 0,
+                "scored_fresh": len(samples),
+            },
+            version_consistency=self._version_consistency_block(snap_new, registration),
+            registration=registration,
+            notes=REVISION_REPORT_NOTES,
+        )
 
     def export_ledger(self, export_path: str | os.PathLike[str]) -> LedgerExportReceipt:
         return self.cite_ledger.export_json_atomic(export_path)

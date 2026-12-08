@@ -1,0 +1,134 @@
+[
+  {
+    "query_id": "Q-N1-FIRE",
+    "relevant_clause_ids": ["SOP-N1-FIRE-V2-C1", "SOP-N1-FIRE-V2-C2"],
+    "predicted_clause_ids": ["SOP-N1-FIRE-V2-C1", "SOP-N2-FIRE-V3-C1", "SOP-N1-FIRE-V2-C2", "SOP-N2-FIRE-V3-C2"],
+    "grounded_sentences": 4,
+    "total_sentences": 4,
+    "revoked_cited": 0,
+    "acl_denied_cited": 0,
+    "retrieval": {
+      "query_text": "左线K10+800货车起火冒烟，SEC-N1怎么控烟？",
+      "operator": {
+        "operator_id": "op_eval_duty",
+        "shift_role": "duty_monitor",
+        "clearance_level": 2,
+        "allowed_bores": ["left_bore", "right_bore"],
+        "allowed_sections": ["SEC-N1", "SEC-N2", "SEC-S1", "SEC-S2"],
+        "allowed_cross_passages": ["XC-01", "XC-02", "XC-03"]
+      },
+      "as_of_utc": "2026-06-15T06:30:00Z",
+      "top_k": 4
+    }
+  },
+  {
+    "query_id": "Q-N2-FIRE",
+    "relevant_clause_ids": ["SOP-N2-FIRE-V3-C1", "SOP-N2-FIRE-V3-C2"],
+    "predicted_clause_ids": ["SOP-N2-FIRE-V3-C1", "SOP-N1-FIRE-V2-C2", "SOP-N1-FIRE-V2-C1", "SOP-N2-FIRE-V3-C2"],
+    "grounded_sentences": 4,
+    "total_sentences": 4,
+    "revoked_cited": 0,
+    "acl_denied_cited": 0,
+    "retrieval": {
+      "query_text": "左线SEC-N2 K13+200客车起火，烟雾逼近XC-03横通道，如何控烟？",
+      "operator": {
+        "operator_id": "op_eval_duty",
+        "shift_role": "duty_monitor",
+        "clearance_level": 2,
+        "allowed_bores": ["left_bore", "right_bore"],
+        "allowed_sections": ["SEC-N1", "SEC-N2", "SEC-S1", "SEC-S2"],
+        "allowed_cross_passages": ["XC-01", "XC-02", "XC-03"]
+      },
+      "as_of_utc": "2026-06-15T06:30:00Z",
+      "top_k": 4
+    }
+  },
+  {
+    "query_id": "Q-S1-CO",
+    "relevant_clause_ids": ["SOP-S1-CO-V1-C1"],
+    "predicted_clause_ids": ["SOP-S1-CO-V1-C1", "SOP-N2-FIRE-V3-C1", "SOP-N1-FIRE-V2-C1", "SOP-N2-FIRE-V3-C2"],
+    "grounded_sentences": 3,
+    "total_sentences": 3,
+    "revoked_cited": 0,
+    "acl_denied_cited": 0,
+    "retrieval": {
+      "query_text": "右线SEC-S1一氧化碳超标120ppm，怎么处置？",
+      "operator": {
+        "operator_id": "op_eval_duty",
+        "shift_role": "duty_monitor",
+        "clearance_level": 2,
+        "allowed_bores": ["left_bore", "right_bore"],
+        "allowed_sections": ["SEC-N1", "SEC-N2", "SEC-S1", "SEC-S2"],
+        "allowed_cross_passages": ["XC-01", "XC-02", "XC-03"]
+      },
+      "as_of_utc": "2026-06-15T06:30:00Z",
+      "top_k": 4
+    }
+  },
+  {
+    "query_id": "Q-SHAFT-HV",
+    "relevant_clause_ids": ["SOP-SHAFT-V1-HV-C1"],
+    "predicted_clause_ids": ["SOP-SHAFT-V1-HV-C1", "SOP-N2-FIRE-V3-C1", "SOP-N1-FIRE-V2-C1", "SOP-N2-FIRE-V3-C2"],
+    "grounded_sentences": 3,
+    "total_sentences": 3,
+    "revoked_cited": 0,
+    "acl_denied_cited": 0,
+    "retrieval": {
+      "query_text": "1号排烟竖井高压变电所倒闸后如何联动排烟？",
+      "operator": {
+        "operator_id": "op_eval_engineer",
+        "shift_role": "vent_engineer",
+        "clearance_level": 4,
+        "allowed_bores": ["left_bore", "right_bore", "cross_passage", "exhaust_shaft"],
+        "allowed_sections": ["SEC-N1", "SEC-N2", "SEC-N3", "SEC-S1", "SEC-S2", "SEC-S3", "SHAFT-V1"],
+        "allowed_cross_passages": ["XC-01", "XC-02", "XC-03", "XC-04", "XC-05", "XC-06"]
+      },
+      "as_of_utc": "2026-06-15T06:30:00Z",
+      "top_k": 4
+    }
+  },
+  {
+    "query_id": "Q-XC-PRESS",
+    "relevant_clause_ids": ["SOP-XC-PRESS-V2-C1"],
+    "predicted_clause_ids": ["SOP-XC-PRESS-V2-C1", "SOP-N1-FIRE-V2-C2", "SOP-N2-FIRE-V3-C1", "SOP-SHAFT-V1-HV-C1"],
+    "grounded_sentences": 4,
+    "total_sentences": 4,
+    "revoked_cited": 0,
+    "acl_denied_cited": 0,
+    "retrieval": {
+      "query_text": "XC-04至XC-06横通道防烟门开启前正压风幕怎么建立？",
+      "operator": {
+        "operator_id": "op_eval_engineer",
+        "shift_role": "vent_engineer",
+        "clearance_level": 4,
+        "allowed_bores": ["left_bore", "right_bore", "cross_passage", "exhaust_shaft"],
+        "allowed_sections": ["SEC-N1", "SEC-N2", "SEC-N3", "SEC-S1", "SEC-S2", "SEC-S3", "SHAFT-V1"],
+        "allowed_cross_passages": ["XC-01", "XC-02", "XC-03", "XC-04", "XC-05", "XC-06"]
+      },
+      "as_of_utc": "2026-06-15T06:30:00Z",
+      "top_k": 4
+    }
+  },
+  {
+    "query_id": "Q-N2-FIRE-ENG",
+    "relevant_clause_ids": ["SOP-N2-FIRE-V3-C1", "SOP-N2-FIRE-V3-C2"],
+    "predicted_clause_ids": ["SOP-N2-FIRE-V3-C1", "SOP-N1-FIRE-V2-C2", "SOP-XC-PRESS-V2-C1", "SOP-N1-FIRE-V2-C1"],
+    "grounded_sentences": 4,
+    "total_sentences": 4,
+    "revoked_cited": 0,
+    "acl_denied_cited": 0,
+    "retrieval": {
+      "query_text": "左线SEC-N2 K13+200客车起火，烟雾逼近XC-03横通道，如何控烟？",
+      "operator": {
+        "operator_id": "op_eval_engineer",
+        "shift_role": "vent_engineer",
+        "clearance_level": 4,
+        "allowed_bores": ["left_bore", "right_bore", "cross_passage", "exhaust_shaft"],
+        "allowed_sections": ["SEC-N1", "SEC-N2", "SEC-N3", "SEC-S1", "SEC-S2", "SEC-S3", "SHAFT-V1"],
+        "allowed_cross_passages": ["XC-01", "XC-02", "XC-03", "XC-04", "XC-05", "XC-06"]
+      },
+      "as_of_utc": "2026-06-15T06:30:00Z",
+      "top_k": 4
+    }
+  }
+]

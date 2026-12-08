@@ -31,6 +31,8 @@ ROUTES_MANIFEST: Tuple[Dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/editions/transition", "description": "WAL optimistic-lock SOP publish/supersede/revoke"},
     {"method": "POST", "path": "/api/v1/ledger/export", "description": "Atomic temp-file fsync + os.replace JSON ledger export"},
     {"method": "POST", "path": "/api/v1/eval/run", "description": "Offline Recall@k, NDCG@k, MRR and grounding evaluation"},
+    {"method": "POST", "path": "/api/v1/eval/revision-report", "description": "Incremental before/after revision comparison eval with idempotent registration"},
+    {"method": "GET", "path": "/api/v1/eval/reports", "description": "List registered offline eval report receipts"},
 )
 
 
@@ -130,6 +132,10 @@ class TunnelVentRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/v1/eval/reports":
+            self._send_json(HTTPStatus.OK, {"reports": pipeline.wal_store.list_eval_reports()})
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}", "code": "NOT_FOUND"})
 
     def do_POST(self) -> None:
@@ -155,6 +161,8 @@ class TunnelVentRequestHandler(BaseHTTPRequestHandler):
                 self._handle_ledger_export(pipeline, export_dir, body)
             elif path == "/api/v1/eval/run":
                 self._handle_eval_run(pipeline, body)
+            elif path == "/api/v1/eval/revision-report":
+                self._handle_eval_revision_report(pipeline, body)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}", "code": "NOT_FOUND"})
         except BadRequestError as exc:
@@ -348,6 +356,25 @@ class TunnelVentRequestHandler(BaseHTTPRequestHandler):
             report = pipeline.run_eval(cases_payload=cases_raw, k=k)
         else:
             report = pipeline.run_eval(k=k)
+        self._send_json(HTTPStatus.OK, report.to_dict())
+
+    def _handle_eval_revision_report(self, pipeline: TunnelVentPipeline, body: Dict[str, Any]) -> None:
+        k = int(body.get("k", 5))
+        cases_raw = body.get("cases")
+        if cases_raw is not None and not isinstance(cases_raw, list):
+            raise BadRequestError("'cases' must be a list.")
+        baseline_bundle = body.get("baseline_bundle")
+        if baseline_bundle is not None and not isinstance(baseline_bundle, dict):
+            raise BadRequestError("'baseline_bundle' must be an object.")
+        batch_id = body.get("batch_id")
+        if batch_id is not None and not isinstance(batch_id, str):
+            raise BadRequestError("'batch_id' must be a string.")
+        report = pipeline.run_revision_eval(
+            cases_payload=cases_raw,
+            k=k,
+            batch_id=batch_id or None,
+            baseline_bundle=baseline_bundle,
+        )
         self._send_json(HTTPStatus.OK, report.to_dict())
 
 

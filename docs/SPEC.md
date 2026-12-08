@@ -38,3 +38,11 @@ $$F(z; T) = -T \cdot \text{LogSumExp}(z / T)$$
 - `EMPTY_RELEVANT_SET`：标准相关条款集合为空，分母敏感项安全置 `0.0` 并独立计数
 - `EMPTY_PREDICTIONS`：系统未返回任何条款（如触发 OOD 拒答或全权限拦截）
 - `ALL_NEGATIVE_BUCKET`：评测队列全部由负样本/拒答样本组成，输出 `false_positive_rate` 并禁止 `0/0` 异常
+
+### 2.6 规程修订前后增量对比评测
+设基线报告对应规程语料条款索引为 $I_{old}$，当前钉住快照为 $I_{new}$（均仅含 `active` 预案条款，条款内容指纹覆盖全部检索打分字段），条款级 diff 为 $\Delta = (W, A, C)$（撤出/新增/变更）。对每个评测样本 $s$：
+- 若 $\text{relevant}(s) \not\subseteq \text{clauses}(I_{new})$：标注失效，`EXCLUDED_STALE`，旧成绩不得计入新汇总。
+- 若 $\text{predicted}(s) \not\subseteq \text{clauses}(I_{new})$：旧预测命中已撤出条款，必须 `RECOMPUTED`。
+- 若样本在其 `operator/as_of` 下的候选池指纹映射 $P_{old}(s) = P_{new}(s)$：排名输入逐条款一致，`REUSED` 安全沿用。
+- 若 $P_{old}(s) \ne P_{new}(s)$ 或无法证明相等：落选条款撤出亦可能搅动原排名，保守 `RECOMPUTED`；缺少重跑输入时 `EXCLUDED_STALE`，旧成绩不计入。
+新汇总仅由 `REUSED` 与 `RECOMPUTED` 样本构成；全部重算基于同一钉住快照，登记时版本偏移则整报 `VERSION_SKEW` 作废；报告按确定性 `batch_id` 幂等登记，重试返回原回执。
